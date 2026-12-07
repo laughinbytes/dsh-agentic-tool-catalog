@@ -69,6 +69,10 @@ bound to one conversation.
   is invisible because it is blank, not because it was archived. The isolated instance has no model
   credentials, so the child's model step itself was not exercised there (each attempt failed with
   `INVALID_SHAPE` and the last-known-good path stayed active); that stays a staging/dogfood item.
+- **Scope / release state.** Released 2026-12-07: npm `0.4.0` is `latest` and `next`
+  (tarball sha1 `c855e0b48cd937d2db44b0f747c6481206e1c18f`, 28 files), git tag `v0.4.0` pushed,
+  GitHub Release created. Only this repository changed; the daily Desktop profile was **not**
+  upgraded.
 
 ## 0.3.9 — 2026-11-24
 

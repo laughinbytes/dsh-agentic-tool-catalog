@@ -13,6 +13,39 @@
       `generation.paused` is absent on a healthy host.
 - [ ] `npm run test:presentation` passes; `npm pack --dry-run` contains `lib/subagent-compat.js`.
 
+## 0.4.0 — 2026-12-07 (published 2026-12-07)
+
+Fix: generation is a global background job, so its parent is now a plugin-owned blank root agent instead
+of the user Session that happened to trigger the rebuild. Full detail in `CHANGELOG.md`.
+
+- [x] `npm test`: unit 212/212, real `dsh-tools` / `schemastery` / `storage-domain` 102/102, real
+      activation matrix 33/33, plugin compliance `--strict` A=0 B=0 C=1 (the C item is the known client
+      portal R-UI-04).
+- [x] `npm run test:presentation` passed.
+- [x] `npm pack --dry-run`: version `0.4.0`, 28 files, 407.1 kB packed / 588.4 kB unpacked; includes the
+      new `lib/generation-owner.js`; dev-only `scripts/` are not in the tarball.
+- [x] Real-host verification (isolated DSH 0.2.2-rc.5 quiet profile, no user profile/data touched): a
+      probe plugin added 8 deferred tools and one ordinary Session. On 0.3.9 that Session listed two
+      `agentic-tool-catalog generation` descendants; with 0.4.0 `listDescendants(session)` is `[]`, both
+      generation children have `parentId` = a blank root owner (origin null, parentSession null,
+      blank true), and `catalog_status.generation.owner` reports
+      `{kind:"plugin", state:"ready", sessionId:<owner>, blank:true, archived:false, uses:1}`. The
+      isolated profile has no model credentials, so the child's model step (real grouping output) was
+      not exercised there — the same known gap as 0.3.6/0.3.9.
+- [x] Local git tag `v0.4.0` on `a1e41c2`; main and tag pushed.
+- [x] `npm publish --access public --tag next`, then
+      `npm dist-tag add dsh-agentic-tool-catalog@0.4.0 latest`; registry tarball sha1
+      `c855e0b48cd937d2db44b0f747c6481206e1c18f`, 28 files (downloaded and verified); `latest` and
+      `next` are both 0.4.0.
+      https://www.npmjs.com/package/dsh-agentic-tool-catalog/v/0.4.0
+- [x] 2FA note: the cached `~/.npmrc` token was expired (E401 on whoami). Publish used a web-login token
+      held in a temp userconfig plus the publish-time OTP web-auth page (browser approval); promoting
+      `latest` needed a second OTP approval. Refresh the daily `~/.npmrc` token before the next release.
+- [x] GitHub Release: https://github.com/laughinbytes/dsh-agentic-tool-catalog/releases/tag/v0.4.0
+      (created from the existing tag and marked Latest).
+- [ ] Daily Desktop profile upgrade: **not performed** — this release stopped at the registry/GitHub
+      boundary; the daily profile remains 0.3.9.
+
 ## 0.3.9 — 2026-11-24 (published 2026-11-24)
 
 Three fixes in one release: pure catalog removals no longer start a generation (0.3.7), description-only
