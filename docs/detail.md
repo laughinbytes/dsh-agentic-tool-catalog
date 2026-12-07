@@ -25,15 +25,16 @@ plugin. The catalog saves context, not by making tasks cheaper to run.
 
 ## Good to know
 
-- Works with DSH `>=0.2.1-rc.2 <0.3.0`; tested on `0.2.1-rc.2`, `0.2.2-rc.1`, `0.2.2-rc.2` and `0.2.2-rc.3`.
+- Works with DSH `>=0.2.1-rc.2 <0.3.0`; tested on `0.2.1-rc.2`, `0.2.2-rc.1`, `0.2.2-rc.2` and `0.2.2-rc.3` (owner-agent generation also on `0.2.2-rc.5`).
 - v1 covers **tools**; native skills keep their normal behavior.
 - The catalog is derived data and contains no messages, prompts, tool results or credentials.
 - It does **not** regenerate on a timer: only when the set of available tools changes. A change that
   only removes tools is applied locally (no model, no generation); a new tool triggers one incremental
   generation. One-time generation is cached, so a stable tool set costs nothing extra after the first run.
 - Generation is serialized app-wide by default (one real generator at a time). A timed-out generation is
-  cancelled immediately, and each background child session is archived afterwards, so generations
-  never pile up in your session list.
+  cancelled immediately, and each background child session is archived afterwards. Generation runs under
+  a plugin-owned blank agent, not under the conversation that triggered it, so generator child sessions
+  never appear in a Session's subagent list and the catalog work stays a global background job.
 - Tool lists that flip while a plugin reconnects are stabilized first: the catalog updates after a ~2.5 s
   quiet window (hard cap 30 s), so a bridge re-adding its tools does not trigger a generation per event.
 - If a refresh fails, the last successful catalog stays active and retries with exponential backoff;

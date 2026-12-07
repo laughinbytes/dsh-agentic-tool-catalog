@@ -77,7 +77,7 @@ if (NEED_ZOD) {
 }
 
 mkdirSync(PLUGIN_DIR, { recursive: true })
-for (const file of ['index.js', 'catalog.js', 'change-buffer.js', 'generation.js', 'generation-queue.js', 'session-retire.js', 'store.js', 'subagent-compat.js']) {
+for (const file of ['index.js', 'catalog.js', 'change-buffer.js', 'generation.js', 'generation-owner.js', 'generation-queue.js', 'session-retire.js', 'store.js', 'subagent-compat.js']) {
   cpSync(join(PLUGIN, 'lib', file), join(PLUGIN_DIR, file))
 }
 
@@ -121,6 +121,7 @@ if (defaults) {
   eq(defaults.promptNote, true, '默认 promptNote=true')
   eq(defaults.extraDeferred, [], '默认 extraDeferred=[]')
   eq(defaults.catalogProvider, 'spawn', '默认 catalogProvider=spawn')
+  eq(defaults.catalogOwner, 'plugin', '默认 catalogOwner=plugin（插件自持 owner，新行为）')
   eq(defaults.catalogTimeoutMs, 120000, '默认 catalogTimeoutMs=120000')
   eq(defaults.catalogMaxConcurrentGenerations, 1, '默认 catalogMaxConcurrentGenerations=1（全局单飞）')
   eq(defaults.catalogCacheMaxEntries, 64, '默认 catalogCacheMaxEntries=64')
@@ -129,6 +130,15 @@ if (defaults) {
   eq(defaults.catalogStabilizeMs, 2500, '默认 catalogStabilizeMs=2500（tools/change 稳定窗口开）')
   eq(defaults.catalogStabilizeMaxMs, 30000, '默认 catalogStabilizeMaxMs=30000（硬上限）')
   check(!('strategy' in defaults), 'Config 无 strategy 字段')
+  // 回滚开关：catalogOwner=session 保留旧行为；未知值在配置校验期就拒绝。
+  try {
+    eq(plugin.Config({ catalogOwner: 'session' }).catalogOwner, 'session', 'catalogOwner=session 可配置（回滚用）')
+    let rejected = false
+    try { plugin.Config({ catalogOwner: 'bogus' }) } catch { rejected = true }
+    check(rejected, 'catalogOwner 未知值被 Config 拒绝')
+  } catch (error) {
+    check(false, 'catalogOwner 校验', error.message)
+  }
   check(!('strategyFile' in defaults), 'Config 无 strategyFile')
 }
 // 注意：schemastery 对未知字段是透传而非报错，故不做“拒绝未知字段”断言；
@@ -201,9 +211,12 @@ console.log('== 目录变化：纯删除不启动第二个生成（真实 apply 
   }
 
   let generationStarts = 0
+  /** 每次 startActivation 收到的 spec（用于断言 parent 是插件自持 owner，不是触发会话）。 */
+  const activationSpecs = []
   const host = {
-    startActivation: async () => {
+    startActivation: async (spec) => {
       generationStarts += 1
+      activationSpecs.push(spec)
       return {
         childId: `child-removal-${generationStarts}`,
         result: Promise.resolve({ structured: { groups: groupsFor(toolDefs) } }),
@@ -238,6 +251,27 @@ console.log('== 目录变化：纯删除不启动第二个生成（真实 apply 
     ctx: agentCtx,
   }
   const agentsList = [agent, restoredAgent]
+  // 插件自持的生成 owner（真实宿主里是 agents.create() 创建并 announce 的空白根 agent）。
+  const ownerAgent = {
+    id: 'catalog-owner-e2e',
+    session: {
+      header: { id: 'catalog-owner-e2e', origin: undefined, createdAt: Date.now() + 2000 },
+      snapshotEvents: () => [],
+      requestHeader: () => undefined,
+    },
+    options: {},
+    ctx: agentCtx,
+  }
+  let ownerCreations = 0
+  const agentsService = {
+    list: () => agentsList,
+    get: (id) => agentsList.find((candidate) => candidate.id === id),
+    create: async () => {
+      ownerCreations += 1
+      if (!agentsList.includes(ownerAgent)) agentsList.push(ownerAgent)
+      return { agent: ownerAgent, dispose: async () => {} }
+    },
+  }
 
   const registrations = []
   const handlers = new Map()
@@ -249,7 +283,7 @@ console.log('== 目录变化：纯删除不启动第二个生成（真实 apply 
       schemas() { return toolDefs },
     },
     get(name) {
-      if (name === 'agents') return { list: () => agentsList }
+      if (name === 'agents') return agentsService
       if (name === 'subagents') return host
       return undefined
     },
@@ -293,6 +327,13 @@ console.log('== 目录变化：纯删除不启动第二个生成（真实 apply 
   eq(generated.catalog.source, 'agent', '初始：首次生成产出 agent 目录')
   eq(generated.catalog.total, 7, '初始：目录 7 个按需工具')
   eq(generationStarts, 1, '初始：启动一次生成子代理')
+  check(ownerCreations === 1, 'owner：默认模式懒创建一个空白根 agent')
+  check(activationSpecs[0]?.parent === ownerAgent, 'owner：child 的 parent 是插件自持 owner（不是触发会话）')
+  check(activationSpecs[0]?.parent !== agent, 'owner：触发会话不是 child 的 parent（不再挂进用户会话树）')
+  check(activationSpecs[0]?.cwd === undefined || typeof activationSpecs[0].cwd === 'string', 'owner：cwd 继承字段形状合法')
+  eq(generated.generation.owner.kind, 'plugin', 'owner：catalog_status.generation.owner.kind=plugin')
+  eq(generated.generation.owner.sessionId, ownerAgent.id, 'owner：状态报告 owner sessionId')
+  eq(generated.generation.owner.state, 'ready', 'owner：状态 ready')
 
   // 按公开路径加载一个工具（会把名字记进 state.loaded）。
   await removalSearch.execute({ query: 'calendar list' }, { agent })
@@ -348,6 +389,9 @@ console.log('== 目录变化：纯删除不启动第二个生成（真实 apply 
   await waitFor(async () => (await snapshot()).generation.runs >= 2 && (await snapshot()).catalog.source === 'agent', '稳定后新增生成完成')
   const afterAddition = await snapshot()
   eq(generationStarts, 2, '连续两次变化：只启动一次生成（合并批次）')
+  eq(ownerCreations, 1, 'owner：第二次生成复用同一个 owner（不每次新建）')
+  check(activationSpecs[1]?.parent === ownerAgent, 'owner：第二次生成的 parent 仍是 owner')
+  check(agentsList.includes(ownerAgent), 'owner：owner 出现在 agents.list() 里')
   eq(afterAddition.catalog.source, 'agent', '新增：生成成功后 source=agent')
   eq(afterAddition.catalog.total, 8, '新增：稳定快照含两次变化的两个新工具（8 个工具）')
   eq(afterAddition.catalog.groups.length, 6, '新增：分组覆盖两个新工具')

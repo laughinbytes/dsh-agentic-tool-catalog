@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.4.0 — 2026-12-07
+
+Fix: catalog generation was owned by whichever user session happened to trigger the rebuild. Every
+generation child (`agentic-tool-catalog generation`) became a subagent descendant of that Session.
+`catalogArchiveChildSessions` hides child sessions from the session list, but it does not remove them
+from the subagent tree: `list_agents` still shows them. Observed locally (DSH 0.2.2-rc.5): one
+long-lived session accumulated 18 generation children over 4 days, so a global background job looked
+bound to one conversation.
+
+- **Plugin-owned generation owner (default).** New `lib/generation-owner.js`: the plugin lazily creates
+  one blank root agent via `ctx.agents.create()` and uses it as the `parent` of every
+  `subagents.startActivation()`. Generation children now live under that owner, never under a user
+  Session, so no user Session's `list_agents` gains catalog children.
+- **Why an owner agent, not a parent address.** In 0.2.2-rc.5 `startActivation()` requires
+  `spec.parent` to be a registered live Agent (`rootOf()` checks `ctx.agents.get(parent.id) === parent`
+  and derives cwd/preset/policy from `parent.session`/`parent.ctx`); a bare id or address cannot
+  replace it. The owner keeps the real-DSH-subagent form required since 2026-11-10 (it is not a
+  one-shot `llm.stream` call).
+- **Hidden while active; best-effort archive on unload.** The owner Session is a blank root (no
+  `turn/start`); the Web session list filters blank sessions out (`sessionVisible()` in
+  `dsh-client-ui-workspace`), so it is invisible while the plugin runs. While in use the owner must
+  **not** be archived: the archived-ancestor gate rejects every model step of an archived Session's
+  descendants (`ArchivedSessionGate` / the subagent `agent/pre-step` listener), and the owner is the
+  children's `parentSession`. On plugin unload the disposer drains the owner tree, disposes the owner
+  agent, then archives the owner Session when `workspaceRegistry` is still mounted; the next instance
+  resumes it and `unarchiveSession()` runs before any child is started. On process shutdown the
+  Workspace registry can already be unmounted (observed on a graceful SIGTERM stop of an isolated
+  instance), so that archive is a best-effort no-op — visibility never depends on it, because a blank
+  Session is hidden by its blankness. Generation children are still archived per attempt
+  (`catalogArchiveChildSessions` unchanged).
+- **Lifecycle.** `acquire()` is lazy and reuses one owner per plugin instance. The Session id is kept in
+  the process-wide shared state and the next plugin instance (HMR reload) tries `agents.resume()` first,
+  so a reload does not mint a new blank Session. On plugin unload the disposer drains the owner's
+  subagent tree (`subagents.drainDescendants([owner])`, bounded 5 s) and then disposes the owner agent
+  handle (bounded 5 s). An externally disposed owner is recreated on the next generation.
+- **Inherited generation route.** Because the parent is now the owner, the child's model route, cwd and
+  agent preset are passed explicitly on the activation spec from the triggering Session
+  (`session.requestHeader().config` / `agent.options`, header cwd, `agentPresets.composedPreset(agent.ctx)`),
+  matching what the host previously derived from the user-Session parent. Prompt, output schema,
+  validation, cache/queue/dedupe/backoff/archive behaviour are unchanged.
+- **Failure fallback.** If the owner cannot be created (no `agents.create`, creation/resume failure),
+  generation fails with `OWNER_UNAVAILABLE` / `OWNER_CREATE_FAILED` / `OWNER_CREATE_TIMEOUT` and keeps
+  the last-known-good catalog with exponential backoff; it never falls back to the user Session as
+  parent (that would reintroduce the leak). `catalogOwner: session` restores the previous behaviour
+  exactly.
+- **Configuration.** `catalogOwner: plugin | session`, default `plugin` (new behaviour); `session` is
+  the rollback value. No other config semantics changed.
+- **Observability.** `catalog_status.generation.owner` reports `{ kind, state, sessionId, blank,
+  archived, createdAt, acquiredAt, lastUsedAt, uses, creations, resumes, resumeFailures, recreations,
+  failures, lastError }` — enough to tell which agent is the parent for this generation and whether it
+  is reusable.
+- **Tests.** Unit 212/212 (was 178): owner reuse, resume across a plugin reload, resume-failure fallback,
+  no fallback to the user Session, dispose order (drain → handle dispose), owner observability; legacy
+  activation tests pin `catalogOwner: 'session'`. Real-package apply suite 102/102 (was 89): the fake
+  host records the activation spec and asserts `parent` is the plugin owner, the owner is created once,
+  the user Session retains no catalog descendants, and `generation.owner` reports the owner id/state;
+  plus config default and unknown-value rejection. Activation matrix 33/33 and compliance A=0 B=0
+  unchanged.
+- **Real-host check (isolated DSH 0.2.2-rc.5 instance).** A probe plugin added 8 deferred tools and one
+  ordinary Session. On 0.3.9 that Session accumulated two `agentic-tool-catalog generation` children;
+  with this change there is a blank root owner (origin null, parentSession null, blank true), both
+  generation children have `parentId` = owner id, `listDescendants(userSession)` is `[]`, and
+  `catalog_status.generation.owner` = `{ kind: "plugin", state: "ready", sessionId: <owner>, blank:
+  true, archived: false, uses: 1 }`. A probe-owned effect disposer also showed that on a graceful
+  SIGTERM stop the Workspace registry is already unmounted when plugin disposers run
+  (`workspaceRegistry` unavailable), so the unload archive is a best-effort no-op — the owner Session
+  is invisible because it is blank, not because it was archived. The isolated instance has no model
+  credentials, so the child's model step itself was not exercised there (each attempt failed with
+  `INVALID_SHAPE` and the last-known-good path stayed active); that stays a staging/dogfood item.
+
 ## 0.3.9 — 2026-11-24
 
 Fix: bridge MCP plugins that drop and re-register their tools on reconnect made the catalog compute

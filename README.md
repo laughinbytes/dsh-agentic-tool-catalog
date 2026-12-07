@@ -44,6 +44,14 @@ by `search_tools` when a task actually needs them.
   use the previous catalog (a just-added tool appears after the window; a removed tool may linger
   briefly). Set `catalogStabilizeMs: 0` to disable. State: `catalog_status.generation.stabilize`.
 
+- **A global job, not a session's child**: generation runs under a **plugin-owned blank root agent**
+  (lazily created with `ctx.agents.create()`), never under the Session that happened to trigger the
+  rebuild. Generation children therefore only appear in that owner's subagent tree — no user Session's
+  `list_agents` gains `agentic-tool-catalog generation` children — and the owner Session is blank, so
+  the session list stays clean. On plugin unload it is best-effort archived (a blank Session is hidden
+  either way) and unarchived before the next generation. `catalogOwner: session` restores the old
+  parent for rollback.
+  State: `catalog_status.generation.owner`.
 - **Observable**: `catalog_status` exposes catalog freshness/origin, groups, loaded tools, generation and
   storage health.
 
@@ -53,7 +61,8 @@ by `search_tools` when a task actually needs them.
 agent needs tools
   → tool catalog fingerprint (tool names + cache namespace)
   → hot cache / official Storage hit?  ── yes → use catalog
-  → no: generate with a DSH sub-agent (incremental if a previous catalog exists)
+  → no: generate with a DSH sub-agent under the plugin-owned owner agent
+        (incremental if a previous catalog exists)
         → validate (100% coverage, no duplicates, sane groups)
         → cache in official Storage + apply catalog (restriction releases tools on demand)
         → failure: retry once with error feedback; still failing → keep last successful grouping
@@ -74,7 +83,9 @@ agent needs tools
   retrying on every prompt.
 - **No leaked generations**: the timeout is enforced by cancelling the child, and each attempt's
   `origin=subagent` session is archived afterwards — hidden from every session list, with residual work
-  stopped. Controlled by `catalogArchiveChildSessions` (default `true`).
+  stopped. Controlled by `catalogArchiveChildSessions` (default `true`). The generation parent is the
+  plugin's own blank root agent (see above), so generation never accumulates inside a user Session's
+  subagent tree; on plugin unload its subagent tree is drained and the owner agent is disposed.
 - **Generation is keyed by the tool set, not by time**: one generation per unique tool fingerprint; the result is
   cached in official Storage and reused across sessions/restarts. There is no periodic refresh — the timestamp
   only moves when the tool set actually changes (install/remove a plugin or MCP server, preset change, etc.).
@@ -90,7 +101,7 @@ agent needs tools
 | Tool | Parameters | Behavior |
 |---|---|---|
 | `search_tools` | `query: string`, `limit?: number` | Search the catalog by intent/keywords (name, description, group id/description). Exact group-name queries load the whole group (up to `groupMaxResults`). Loaded tools become callable for the rest of the session (directly, or as `tools.<name>` inside `run_code`). |
-| `catalog_status` | — | Read-only JSON: `catalog` (source/freshness/origin/total/groups/others), `session` (loaded/pending/restriction), `generation` (runs, cache hits, failures, timeouts, retries, dedupe, stale uses, incremental runs, removal-only skips, pruned loaded tools, description refreshes, stabilization window state, archived child sessions, queue active/pending/joined/skipped, last error/ok, instance), `storage` (mode/entries/maxEntries/evicted), `warnings`. |
+| `catalog_status` | — | Read-only JSON: `catalog` (source/freshness/origin/total/groups/others), `session` (loaded/pending/restriction), `generation` (runs, cache hits, failures, timeouts, retries, dedupe, stale uses, incremental runs, removal-only skips, pruned loaded tools, description refreshes, stabilization window state, archived child sessions, queue active/pending/joined/skipped, `owner` = generation parent kind/state/sessionId/lifecycle counters, last error/ok, instance), `storage` (mode/entries/maxEntries/evicted), `warnings`. |
 
 A short `catalog:note` system-prompt section lists deferred groups and counts; during bootstrap/stale states it
 adds one explicit line explaining that the catalog is initializing/refreshing.
@@ -108,6 +119,7 @@ adds one explicit line explaining that the catalog is initializing/refreshing.
     extraKeepResident: []    # append globs that must always stay visible
     extraDeferred: []        # force globs to stay deferred
     catalogProvider: spawn   # DSH subagent provider used for generation
+    catalogOwner: plugin     # generation parent: plugin-owned blank root agent; `session` = old behaviour
     catalogTimeoutMs: 120000 # per-generation timeout (cancelled, not just aborted, when it fires)
     catalogMaxConcurrentGenerations: 1 # app-wide concurrent generator limit (clamped to 1..4)
     catalogCacheMaxEntries: 64 # max cached tool fingerprints in official Storage
@@ -119,6 +131,11 @@ adds one explicit line explaining that the catalog is initializing/refreshing.
 
 Most profiles need no configuration. New plugins/MCP servers are picked up automatically on the next catalog
 change; if a tool must always be visible, add it to `extraKeepResident`.
+
+Upgrading from 0.3.x changes nothing in your config: `catalogOwner` defaults to `plugin`, and the catalog
+content/caching/scheduling behaviour is unchanged — only the generation parent moved from the triggering
+Session to the plugin-owned agent. Set `catalogOwner: session` only to roll back to the old parent
+(generation children then reappear under the triggering Session's `list_agents`).
 
 ## Install
 
@@ -134,7 +151,8 @@ dsh plugin add /path/to/dsh-agentic-tool-catalog
 ```
 
 Published package: `dsh-agentic-tool-catalog` (npm). Requires DSH `>=0.2.1-rc.2 <0.3.0`;
-tested with `0.2.1-rc.2`, `0.2.2-rc.1`, `0.2.2-rc.2` and `0.2.2-rc.3` (both subagent activation shapes are supported).
+tested with `0.2.1-rc.2`, `0.2.2-rc.1`, `0.2.2-rc.2` and `0.2.2-rc.3` (both subagent activation shapes are supported);
+the plugin-owned generation owner was verified on `0.2.2-rc.5`.
 
 ```bash
 dsh plugin --profile web add dsh-agentic-tool-catalog

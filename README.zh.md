@@ -33,6 +33,12 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
   持续抖动也到点必算一次。窗口内 `search_tools` 和系统提示用上一版目录（新工具窗口结束后可见，
   被移除工具可能短暂残留）；`catalogStabilizeMs: 0` 可关闭去抖；状态见
   `catalog_status.generation.stabilize`；
+- **全局后台工作，不挂在用户会话下**：生成由**插件自持的空白根 agent** 当 parent（懒创建，
+  `ctx.agents.create()`），不是恰好触发重建的那个会话。生成子会话只出现在 owner 的 subagent 树里，
+  任何用户会话的 `list_agents` 都不会新增 `agentic-tool-catalog generation` 子会话；owner 会话是空白会话，
+  不会出现在会话列表；插件卸载时尽力归档 owner 会话（空白会话本来就不显示，归档是附加语义），
+  下一次生成前先 unarchive。
+  `catalogOwner: session` 可退回旧行为（回滚用）；状态见 `catalog_status.generation.owner`；
 - **可观测**：`catalog_status` 提供目录新鲜度/来源、分组、已加载、生成与存储健康状态。
 
 ## 工作机制
@@ -41,7 +47,7 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
 需要工具
   → 目录指纹（工具名 + 缓存命名空间）
   → 内存/官方 Storage 命中？ ── 是 → 直接使用
-  → 否：用 DSH 子代理生成（有上次目录时优先增量）
+  → 否：用 DSH 子代理（parent = 插件自持的 owner agent）生成，有上次目录时优先增量
         → 校验（100% 覆盖、无重复、组合理）
         → 写入官方 Storage 并应用目录（按需释放工具）
         → 失败：带错误反馈重试一次；仍失败 → 沿用最近一次成功分组
@@ -56,7 +62,9 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
   同一工具指纹的请求跨会话合并；已有生成在跑时预热直接跳过；失败后按指数退避（10 分钟 → 6 小时）重试，
   不再每次 prompt 都重起；
 - **生成会话不泄漏**：超时会取消子代理并等待其结束；每次尝试的 `origin=subagent` 会话之后都会归档
-  （从所有会话列表隐藏、停掉残留活动）。`catalogArchiveChildSessions` 默认 `true`，排障时可关；
+  （从所有会话列表隐藏、停掉残留活动）。`catalogArchiveChildSessions` 默认 `true`，排障时可关。
+  生成的 parent 是插件自持的空白根 agent（见上），所以生成不会堆进用户会话的 subagent 树；插件卸载时
+  会先 drain owner 的 subagent 树，再释放 owner agent；
 - **生成由工具集决定，不是按时间**：同一份工具指纹只生成一次，结果缓存进官方 Storage，跨会话/重启复用；
   **没有定时刷新**——只有工具集真的变了（装/卸插件、MCP server 上下线、preset 变化等）才会重新生成。
   `catalogs` 表最多保留 `catalogCacheMaxEntries`（默认 64）个指纹，超出按创建时间淘汰最旧。
@@ -70,7 +78,7 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
 | 工具 | 参数 | 行为 |
 |---|---|---|
 | `search_tools` | `query: string`，`limit?: number` | 按意图/关键词搜索目录（名字、描述、组名/组描述）；query 精确等于组名时整组加载（≤`groupMaxResults`）；加载后本会话即可调用；若当前是 PTC 预设，则在 `run_code` 程序里以 `tools.search_tools(...)` 调用 |
-| `catalog_status` | — | 只读 JSON：`catalog`（来源/新鲜度/来源类型/总数/分组/others）、`session`（已加载/待加载/restriction）、`generation`（次数、缓存命中、失败、超时、重试、去重、stale 次数、增量次数、纯删除跳过次数、清理的 loaded 工具数、说明刷新次数、稳定窗口状态、已归档子会话、queue 活动/排队/合并/跳过、last error/ok、实例）、`storage`（模式/条数/上限/已淘汰）、`warnings` |
+| `catalog_status` | — | 只读 JSON：`catalog`（来源/新鲜度/来源类型/总数/分组/others）、`session`（已加载/待加载/restriction）、`generation`（次数、缓存命中、失败、超时、重试、去重、stale 次数、增量次数、纯删除跳过次数、清理的 loaded 工具数、说明刷新次数、稳定窗口状态、已归档子会话、queue 活动/排队/合并/跳过、`owner` = 生成 parent 的 kind/state/sessionId/生命周期计数、last error/ok、实例）、`storage`（模式/条数/上限/已淘汰）、`warnings` |
 
 系统提示里有一个 `catalog:note` 段：列出延迟分组和数量；初始化中/刷新中会额外写明一行状态。
 
@@ -87,6 +95,7 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
     extraKeepResident: []    # 追加"必须常驻"的 glob
     extraDeferred: []        # 强制按需的 glob
     catalogProvider: spawn   # 生成用子代理 provider
+    catalogOwner: plugin     # 生成 parent：插件自持空白根 agent；`session` = 旧行为（回滚用）
     catalogTimeoutMs: 120000 # 单次生成超时（到点会取消子代理，不只是 abort）
     catalogMaxConcurrentGenerations: 1 # 进程级并发生成上限（夹在 1..4）
     catalogCacheMaxEntries: 64 # 官方 Storage 最多保留的目录指纹数
@@ -98,6 +107,10 @@ Agentic Tool Catalog 换一种做法：上下文里只保留一份**目录**。�
 
 大多数情况下**不需要任何配置**；新装插件/MCP 在目录变化时自动收编；只有"某工具必须永远可见"时才需要
 `extraKeepResident`。
+
+从 0.3.x 升级不需要改配置：`catalogOwner` 默认 `plugin`，目录内容/缓存/调度行为都不变，只是生成 parent
+从「触发会话」换成了插件自持 agent。只有要回滚到旧 parent 行为（生成子会话重新出现在触发会话的
+`list_agents` 下）时才设 `catalogOwner: session`。
 
 ## 安装
 
@@ -112,7 +125,8 @@ dsh plugin add /path/to/dsh-agentic-tool-catalog
 ```
 
 发布包：`dsh-agentic-tool-catalog`（npm）；要求 DSH `>=0.2.1-rc.2 <0.3.0`，
-已在 `0.2.1-rc.2`、`0.2.2-rc.1`、`0.2.2-rc.2` 与 `0.2.2-rc.3` 上验证（两种子代理激活 spec 形状都支持）。
+已在 `0.2.1-rc.2`、`0.2.2-rc.1`、`0.2.2-rc.2` 与 `0.2.2-rc.3` 上验证（两种子代理激活 spec 形状都支持）；
+插件自持生成 owner 的路径已在 `0.2.2-rc.5` 上验证。
 
 ## 性能（A/B：用 vs 不用）
 

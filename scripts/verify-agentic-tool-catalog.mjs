@@ -164,7 +164,7 @@ const fakeSubagents = {
   },
   getProvider: () => ({ name: 'spawn' }),
 }
-const grouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? fakeSubagents : undefined) }, { catalogProvider: 'spawn', catalogTimeoutMs: 5000 })
+const grouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? fakeSubagents : undefined) }, { catalogProvider: 'spawn', catalogOwner: 'session', catalogTimeoutMs: 5000 })
 check(grouper.enabled() === true, '子代理客户端：服务可用')
 const generated = await grouper.generate({ agent: fakeAgent, tools: agentTools })
 check(generated.groups !== undefined && generated.groups.length === 6, '子代理客户端：返回合法分组')
@@ -183,13 +183,13 @@ const flatOnly = {
   },
   getProvider: () => ({ name: 'spawn' }),
 }
-const flatGrouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? flatOnly : undefined) }, {})
+const flatGrouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? flatOnly : undefined) }, { catalogOwner: 'session' })
 const flatResult = await flatGrouper.generate({ agent: fakeAgent, tools: agentTools })
 check(flatResult.groups !== undefined && flatGrouper.stats.failures === 0, '激活 spec 回归：rc.2 扁平契约下不再 AGENT_FAILED')
 const failGrouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? {
   startActivation: async () => ({ result: Promise.resolve({ structured: { groups: [] } }), dispose: async () => {} }),
   getProvider: () => ({ name: 'spawn' }),
-} : undefined) }, {}, undefined, { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, fallbacks: 0, lastError: null, lastOkAt: null })
+} : undefined) }, { catalogOwner: 'session' }, undefined, { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, fallbacks: 0, lastError: null, lastOkAt: null })
 const failedGeneration = await failGrouper.generate({ agent: fakeAgent, tools: agentTools })
 check(failedGeneration.error?.code === 'TOO_FEW_GROUPS' && failGrouper.stats.failures === 1, '子代理客户端：不合法输出失败并计数')
 let calls = 0
@@ -199,13 +199,277 @@ const retryGrouper = createAgentGrouper({ get: (name) => (name === 'subagents' ?
     return { result: Promise.resolve({ structured: calls === 1 ? { groups: [] } : validGroups }), dispose: async () => {} }
   },
   getProvider: () => ({ name: 'spawn' }),
-} : undefined) }, {}, undefined, { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, fallbacks: 0, lastError: null, lastOkAt: null })
+} : undefined) }, { catalogOwner: 'session' }, undefined, { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, fallbacks: 0, lastError: null, lastOkAt: null })
 const retried = await retryGrouper.generate({ agent: fakeAgent, tools: agentTools })
 check(retried.groups !== undefined && retryGrouper.stats.retries === 1, '子代理客户端：失败后带反馈重试一次成功')
-const noService = createAgentGrouper({ get: () => undefined }, {})
+const noService = createAgentGrouper({ get: () => undefined }, { catalogOwner: 'session' })
 check(noService.enabled() === false, '子代理客户端：无服务时 disabled')
 check((await noService.generate({ agent: fakeAgent, tools: agentTools })).error?.code === 'NO_SUBAGENT_SERVICE', '子代理客户端：无服务返回错误')
 check(noService.stats.failures === 1 && noService.stats.lastError?.code === 'NO_SUBAGENT_SERVICE', '子代理客户端：provider 不可用也计入 failures/lastError（观测缺口已修）')
+
+console.log('== 生成 owner（默认）：插件自持 parent，不挂进触发会话树 ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  const ownerAgent = {
+    id: 'catalog-owner-test',
+    session: {
+      header: { id: 'catalog-owner-test', origin: undefined, createdAt: Date.now() },
+      snapshotEvents: () => [],
+      requestHeader: () => undefined,
+    },
+    options: {},
+    ctx: {},
+  }
+  const triggerAgent = {
+    id: 'user-session-owner-test',
+    session: {
+      header: { id: 'user-session-owner-test', origin: 'main', cwd: '/tmp/catalog-workspace' },
+      requestHeader: () => ({ config: { provider: 'trigger-provider', model: 'trigger-model', reasoningEffort: 'high' } }),
+    },
+    options: { maxTokens: 4096 },
+    ctx: {},
+  }
+  const created = []
+  let disposedOwners = 0
+  const ownerAgents = {
+    list: () => [ownerAgent],
+    get: (id) => (id === ownerAgent.id ? ownerAgent : undefined),
+    create: async (options) => {
+      created.push(options)
+      return { agent: ownerAgent, dispose: async () => { disposedOwners += 1 } }
+    },
+  }
+  let spec
+  let started = 0
+  const lifecycle = []
+  const archivedSessions = []
+  const workspaceRegistry = {
+    get archivedSessionIds() { return archivedSessions },
+    archiveSession: async (sessionId) => { lifecycle.push('archive'); archivedSessions.push(sessionId) },
+    unarchiveSession: async (sessionId) => {
+      lifecycle.push('unarchive')
+      const index = archivedSessions.indexOf(sessionId)
+      if (index >= 0) archivedSessions.splice(index, 1)
+    },
+  }
+  const host = {
+    startActivation: async (input) => {
+      spec = input
+      started += 1
+      return { childId: `owner-child-${started}`, result: Promise.resolve({ structured: validGroups }), dispose: async () => {} }
+    },
+    getProvider: () => ({ name: 'spawn' }),
+    drainDescendants: async () => { lifecycle.push('drain') },
+  }
+  const ctx = {
+    get: (name) => (name === 'subagents' ? host : name === 'agents' ? ownerAgents : name === 'workspaceRegistry' ? workspaceRegistry : undefined),
+  }
+  const grouper = createAgentGrouper(ctx, {}, undefined, makeStats())
+  const first = await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(first.groups !== undefined && first.groups.length === 6, 'owner：默认模式生成成功（结果格式不变）')
+  check(spec?.parent === ownerAgent, 'owner：child 的 parent 是插件自持 owner')
+  check(spec?.parent !== triggerAgent, 'owner：触发会话不是 child 的 parent（不再挂进用户会话树）')
+  check(created.length === 1 && typeof created[0]?.sessionId === 'string' && created[0].sessionId !== '', 'owner：懒创建一个空白根 agent')
+  check(created[0]?.meta !== undefined && created[0].meta.parentSession === undefined && created[0].meta.origin === undefined, 'owner：创建时没有 parentSession/origin=subagent（真正的根）')
+  check(spec?.agentOptions?.provider === 'trigger-provider' && spec?.agentOptions?.model === 'trigger-model', 'owner：模型路由从触发会话显式继承')
+  check(spec?.agentOptions?.reasoningEffort === 'high' && spec?.agentOptions?.maxTokens === 4096, 'owner：reasoning effort / maxTokens 继承规则与宿主一致')
+  check(spec?.cwd === '/tmp/catalog-workspace', 'owner：child 的 cwd 从触发会话继承')
+  check(grouper.isOwnerAgent(ownerAgent) === true && grouper.isOwnerAgent(triggerAgent) === false, 'owner：isOwnerAgent 只认内部 owner')
+  await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(created.length === 1 && started === 2, 'owner：同一实例内复用 owner，不每次新建')
+  const status = grouper.ownerStatus()
+  check(status.kind === 'plugin' && status.state === 'ready' && status.sessionId === ownerAgent.id, 'owner：catalog_status.generation.owner 报告 kind/state/sessionId')
+  check(status.uses === 2 && status.creations === 1 && status.failures === 0, 'owner：owner 使用/创建次数可观测')
+  await grouper.dispose()
+  check(disposedOwners === 1, 'owner：dispose 释放 owner agent')
+  check(lifecycle.at(-2) === 'drain' && lifecycle.at(-1) === 'archive', 'owner：卸载顺序为 drain owner 树 → 释放 agent → 归档 owner 会话（归档在使用结束之后）')
+  check(archivedSessions.at(-1) === ownerAgent.id, 'owner：卸载后归档 owner 会话')
+  check(grouper.ownerStatus().state === 'disposed', 'owner：dispose 后状态 disposed')
+  const afterDispose = await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(afterDispose.error?.code === 'PLUGIN_DISPOSED' && started === 2, 'owner：dispose 后不再启动生成')
+}
+
+console.log('== 生成 owner：不可用时不回落到用户会话 ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  let started = 0
+  const host = {
+    startActivation: async () => { started += 1; return { childId: 'should-not-exist', result: Promise.resolve({ structured: validGroups }), dispose: async () => {} } },
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const triggerAgent = { id: 'user-session', session: { header: { origin: 'main' } }, ctx: {} }
+  const stats = makeStats()
+  let createAttempts = 0
+  const failingAgents = {
+    create: async () => { createAttempts += 1; throw new Error('agent factory unavailable') },
+    get: () => undefined,
+  }
+  const grouper = createAgentGrouper({
+    get: (name) => (name === 'subagents' ? host : name === 'agents' ? failingAgents : undefined),
+  }, {}, undefined, stats)
+  const failed = await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(failed.error?.code === 'OWNER_CREATE_FAILED', 'owner：创建失败返回 OWNER_CREATE_FAILED')
+  check(started === 0, 'owner：owner 不可用时不会退化成用用户会话当 parent')
+  check(stats.failures === 1 && stats.lastError?.code === 'OWNER_CREATE_FAILED', 'owner：失败计入 generation.failures/lastError')
+  const failedAgain = await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(failedAgain.error?.code === 'OWNER_CREATE_FAILED' && createAttempts === 1, 'owner：失败冷却期内不反复创建')
+  check(grouper.ownerStatus().state === 'unavailable' && grouper.ownerStatus().lastError?.code === 'OWNER_CREATE_FAILED', 'owner：失败状态可观测')
+}
+
+console.log('== 生成 owner：插件重载后 resume 复用同一会话（不每次重载新建） ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  const previousSessionId = 'owner-session-from-previous-instance'
+  const shared = { ownerSessionId: previousSessionId }
+  const ownerAgent = {
+    id: previousSessionId,
+    session: { header: { id: previousSessionId, origin: undefined, createdAt: 123 }, snapshotEvents: () => [] },
+    options: {},
+    ctx: {},
+  }
+  let resolved = 0
+  let created = 0
+  let parent
+  const agents = {
+    get: () => undefined,
+    resume: async (options) => {
+      resolved += 1
+      check(options?.resumeSessionId === previousSessionId, 'owner：resume 用进程内记住的 sessionId')
+      return { agent: ownerAgent, dispose: async () => {} }
+    },
+    create: async () => { created += 1; throw new Error('must not create when resume works') },
+  }
+  const host = {
+    startActivation: async (spec) => { parent = spec.parent; return { result: Promise.resolve({ structured: validGroups }), dispose: async () => {} } },
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const grouper = createAgentGrouper(
+    { get: (name) => (name === 'agents' ? agents : name === 'subagents' ? host : undefined) },
+    {}, undefined, makeStats(), shared,
+  )
+  const result = await grouper.generate({ agent: { id: 'user', session: { header: { origin: 'main' } }, ctx: {} }, tools: agentTools })
+  check(result.groups !== undefined && parent === ownerAgent, 'owner：重载后 resume 的 owner 继续当 parent')
+  check(resolved === 1 && created === 0, 'owner：重载后 resume 复用，不新建会话')
+  const status = grouper.ownerStatus()
+  check(status.resumes === 1 && status.creations === 0 && status.sessionId === previousSessionId, 'owner：resume/creations 计数正确')
+}
+
+console.log('== 生成 owner：resume 失败回退新建 ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  const shared = { ownerSessionId: 'owner-session-gone' }
+  let created = 0
+  let parent
+  const agents = {
+    get: () => undefined,
+    resume: async () => { throw new Error('session/not-found') },
+    create: async ({ sessionId }) => {
+      created += 1
+      return {
+        agent: { id: sessionId, session: { header: { id: sessionId, createdAt: Date.now() }, snapshotEvents: () => [] }, options: {}, ctx: {} },
+        dispose: async () => {},
+      }
+    },
+  }
+  const host = {
+    startActivation: async (spec) => { parent = spec.parent; return { result: Promise.resolve({ structured: validGroups }), dispose: async () => {} } },
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const grouper = createAgentGrouper(
+    { get: (name) => (name === 'agents' ? agents : name === 'subagents' ? host : undefined) },
+    {}, undefined, makeStats(), shared,
+  )
+  const result = await grouper.generate({ agent: { id: 'user', session: { header: { origin: 'main' } }, ctx: {} }, tools: agentTools })
+  const status = grouper.ownerStatus()
+  check(result.groups !== undefined && created === 1 && parent?.id === shared.ownerSessionId, 'owner：resume 失败时新建 owner 并继续生成')
+  check(status.resumeFailures === 1 && status.creations === 1, 'owner：resume 失败计数可观测')
+}
+
+console.log('== 生成 owner：宿主按 effect 顺序先释放 agent 时，卸载仍归档 owner 会话 ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  const ownerAgent = {
+    id: 'catalog-owner-pre-disposed',
+    session: { header: { id: 'catalog-owner-pre-disposed', origin: undefined, createdAt: Date.now() }, snapshotEvents: () => [] },
+    options: {},
+    ctx: {},
+  }
+  const archived = []
+  const workspaceRegistry = {
+    get archivedSessionIds() { return archived },
+    archiveSession: async (sessionId) => { archived.push(sessionId) },
+    unarchiveSession: async () => {},
+  }
+  const agents = {
+    list: () => [],
+    get: (id) => (id === ownerAgent.id ? ownerAgent : undefined),
+    create: async () => ({ agent: ownerAgent, dispose: async () => {} }),
+  }
+  const host = {
+    startActivation: async () => ({ result: Promise.resolve({ structured: validGroups }), dispose: async () => {} }),
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const grouper = createAgentGrouper({
+    get: (name) => (name === 'agents' ? agents : name === 'subagents' ? host : name === 'workspaceRegistry' ? workspaceRegistry : undefined),
+  }, {}, undefined, makeStats())
+  await grouper.generate({ agent: { id: 'user', session: { header: { origin: 'main' } }, ctx: {} }, tools: agentTools })
+  // 模拟 Cordis 逆序释放：agent 生命周期 effect 先跑，插件 effect disposer 后跑。
+  grouper.onAgentDisposed(ownerAgent)
+  await grouper.dispose()
+  check(archived.length === 1 && archived[0] === ownerAgent.id, 'owner：宿主先释放 agent 时，卸载仍会归档 owner 会话（handle.dispose 幂等兜底）')
+}
+
+console.log('== 生成 owner：resume 到已归档的 owner 会先 unarchive ==')
+{
+  const makeStats = () => ({ runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null })
+  const previousSessionId = 'owner-session-archived'
+  const shared = { ownerSessionId: previousSessionId }
+  const archived = new Set([previousSessionId])
+  const unarchived = []
+  const removed = []
+  const ownerAgent = {
+    id: previousSessionId,
+    session: { header: { id: previousSessionId, origin: undefined, createdAt: 1 }, snapshotEvents: () => [] },
+    options: {},
+    ctx: {},
+  }
+  const workspaceRegistry = {
+    get archivedSessionIds() { return [...archived] },
+    unarchiveSession: async (sessionId) => { unarchived.push(sessionId); archived.delete(sessionId) },
+    archiveSession: async () => {},
+  }
+  const agents = {
+    get: () => undefined,
+    resume: async () => ({ agent: ownerAgent, dispose: async () => {} }),
+    create: async () => { throw new Error('must not create') },
+  }
+  let parent
+  const host = {
+    startActivation: async (spec) => { parent = spec.parent; return { result: Promise.resolve({ structured: validGroups }), dispose: async () => {} } },
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const grouper = createAgentGrouper({
+    get: (name) => (name === 'agents' ? agents : name === 'subagents' ? host : name === 'workspaceRegistry' ? workspaceRegistry : undefined),
+  }, {}, undefined, makeStats(), shared)
+  const result = await grouper.generate({ agent: { id: 'user', session: { header: { origin: 'main' } }, ctx: {} }, tools: agentTools })
+  check(result.groups !== undefined && parent === ownerAgent, 'owner：archived owner resume 后可以继续当 parent')
+  check(unarchived.length === 1 && unarchived[0] === previousSessionId && archived.size === 0, 'owner：使用前先 unarchive（否则 archived-ancestor 闸门会拒绝子代理步骤）')
+  check(grouper.ownerStatus().archived === false, 'owner：状态报告 archived=false')
+}
+
+console.log('== 生成 owner：catalogOwner=session 保持旧行为（回滚用） ==')
+{
+  const triggerAgent = { id: 'user-session-legacy', session: { header: { origin: 'main' } }, ctx: {} }
+  let spec
+  const host = {
+    startActivation: async (input) => { spec = input; return { result: Promise.resolve({ structured: validGroups }), dispose: async () => {} } },
+    getProvider: () => ({ name: 'spawn' }),
+  }
+  const grouper = createAgentGrouper({ get: (name) => (name === 'subagents' ? host : undefined) }, { catalogOwner: 'session' })
+  const result = await grouper.generate({ agent: triggerAgent, tools: agentTools })
+  check(result.groups !== undefined && spec?.parent === triggerAgent, 'catalogOwner=session：仍是触发会话当 parent')
+  check(grouper.ownerStatus().kind === 'session' && grouper.ownerStatus().state === 'disabled', 'catalogOwner=session：owner 状态报告 session/disabled')
+}
 
 console.log('== 目录变化判定：纯删除不触发重新分组 ==')
 {
@@ -484,7 +748,7 @@ console.log('== 软闸门（连续形状失败 → 暂停 → 到期恢复）=='
       throw new TypeError("Cannot read properties of undefined (reading 'id')")
     },
     getProvider: () => ({ name: 'spawn' }),
-  } : undefined) }, {}, undefined, pauseStats)
+  } : undefined) }, { catalogOwner: 'session' }, undefined, pauseStats)
   for (let index = 0; index < 3; index += 1) {
     const failed = await shapeFailer.generate({ agent: fakeAgent, tools: agentTools })
     check(failed.error?.code === 'UNSUPPORTED_HOST', `软闸门：第 ${index + 1} 次形状失败标为 UNSUPPORTED_HOST`)
@@ -538,7 +802,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const timeoutStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const timeoutGrouper = createAgentGrouper(timeoutCtx, { catalogTimeoutMs: 40 }, undefined, timeoutStats)
+  const timeoutGrouper = createAgentGrouper(timeoutCtx, { catalogOwner: 'session', catalogTimeoutMs: 40 }, undefined, timeoutStats)
   const startedAt = Date.now()
   const timedOut = await timeoutGrouper.generate({ agent: fakeAgent, tools: agentTools })
   const elapsed = Date.now() - startedAt
@@ -575,7 +839,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const successStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const successGrouper = createAgentGrouper(ctx, {}, undefined, successStats)
+  const successGrouper = createAgentGrouper(ctx, { catalogOwner: 'session' }, undefined, successStats)
   const success = await successGrouper.generate({ agent: fakeAgent, tools: agentTools })
   check(success.groups?.length === 6 && lifecycle.disposed === 1, '成功生成后 dispose 一次')
   check(lifecycle.archived.length === 1 && lifecycle.archived[0].childId === 'child-ok-1', '成功后也归档子会话（不残留在会话列表）')
@@ -605,7 +869,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const failStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const failingGrouper = createAgentGrouper(ctx, {}, undefined, failStats)
+  const failingGrouper = createAgentGrouper(ctx, { catalogOwner: 'session' }, undefined, failStats)
   const failed = await failingGrouper.generate({ agent: fakeAgent, tools: agentTools })
   check(failed.error?.code === 'TOO_FEW_GROUPS' && lifecycle.starts === 2, '校验失败重试一次（共两次 attempt）')
   check(lifecycle.archived.join(',') === 'child-fail-1,child-fail-2', '每次 attempt 的子会话都归档（重试也不泄漏）')
@@ -630,7 +894,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const lateStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const lateGrouper = createAgentGrouper(ctx, { catalogTimeoutMs: 40 }, undefined, lateStats)
+  const lateGrouper = createAgentGrouper(ctx, { catalogOwner: 'session', catalogTimeoutMs: 40 }, undefined, lateStats)
   const startedAt = Date.now()
   const out = await lateGrouper.generate({ agent: fakeAgent, tools: agentTools })
   check(out.error?.code === 'TIMEOUT' && Date.now() - startedAt < 1500, '启动阶段超时也按 TIMEOUT 返回（不悬挂）')
@@ -675,7 +939,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const microStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const microGrouper = createAgentGrouper(ctx, { catalogTimeoutMs: 40 }, undefined, microStats)
+  const microGrouper = createAgentGrouper(ctx, { catalogOwner: 'session', catalogTimeoutMs: 40 }, undefined, microStats)
   const out = await microGrouper.generate({ agent: fakeAgent, tools: agentTools })
   await new Promise((resolve) => setTimeout(resolve, 30))
   check(out.error?.code === 'TIMEOUT', 'abort 后 microtask 才发布 activation：仍按 TIMEOUT 返回')
@@ -695,7 +959,7 @@ console.log('== 生成生命周期：超时真正取消子代理 + 子会话归�
     },
   }
   const stuckStats = { runs: 0, cacheHits: 0, failures: 0, retries: 0, deduped: 0, staleUses: 0, incrementalRuns: 0, lastError: null, lastOkAt: null }
-  const stuckGrouper = createAgentGrouper(ctx, { catalogTimeoutMs: 40 }, undefined, stuckStats)
+  const stuckGrouper = createAgentGrouper(ctx, { catalogOwner: 'session', catalogTimeoutMs: 40 }, undefined, stuckStats)
   const startedAt = Date.now()
   const out = await stuckGrouper.generate({ agent: fakeAgent, tools: agentTools })
   const elapsed = Date.now() - startedAt

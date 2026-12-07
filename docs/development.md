@@ -37,6 +37,22 @@ lists). The unit suite pins the host semantics we must honor, using a fake subag
   the process-wide generation slot.
 - **Retirement** (`lib/session-retire.js`): every attempt (success, validation-failure retry, timeout)
   archives its child via `workspaceRegistry.archiveSession(childId, { stopActivity: true })`.
+- **Owner** (`lib/generation-owner.js`): generation is a global background job, so its parent is a
+  plugin-owned blank root agent created lazily with `ctx.agents.create()`, never the Session that
+  triggered the rebuild. Any user Session's subagent tree therefore never gains
+  `agentic-tool-catalog generation` children. The owner Session is blank, which is what keeps it out
+  of the session list. Never archive it while in use: the archived-ancestor gate rejects the model
+  steps of an archived Session's descendants, and the owner is their `parentSession`. One owner is
+  reused per plugin instance (the process-wide shared state remembers its Session id, and a plugin
+  reload resumes it); on unload the disposer drains the owner tree
+  (`subagents.drainDescendants([owner])`), disposes the owner handle, then best-effort archives the
+  owner Session — all bounded, and the next instance unarchives it before starting a child. Archiving
+  is best-effort by evidence: on a graceful SIGTERM shutdown of an isolated instance the Workspace
+  registry was already unmounted, so the archive call was a no-op; the owner stays invisible because it
+  is a blank Session, not because of the archive. The activation spec explicitly carries the triggering
+  Session's model route/cwd/preset, because the host no longer derives them from the parent.
+  `catalogOwner: session` restores the old parent. If the owner is unavailable, generation fails
+  (`OWNER_*`) and keeps the last-known-good catalog — it never falls back to the user Session.
 - **Scheduling** (`lib/generation-queue.js`): same fingerprint merges across sessions, global
   concurrency is capped, pre-warm is skipped while busy, and the newest pending request wins.
 - **Eviction** (`scripts/verify-agentic-tool-catalog-schema.mjs`): `tables.catalogs` keeps at most
